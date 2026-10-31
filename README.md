@@ -78,6 +78,20 @@ wails build -platform darwin/universal
 
 Artifacts are written to `build/bin/`. During development, `wails dev` hot-reloads your changes.
 
+`tools/package-mac.sh` builds the macOS dmg signed with a Developer ID, and notarizes and staples it when notarization credentials are set (see the script header).
+
+### Releases
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the signed and notarized macOS dmg and the Windows zip and attaches them to a GitHub release. It needs these repository secrets:
+
+| Secret | Value |
+|---|---|
+| `MACOS_CERT_P12` | The "Developer ID Application" certificate and private key exported as .p12, base64-encoded |
+| `MACOS_CERT_PASSWORD` | The password set when exporting the .p12 |
+| `APPLE_ID` | Apple ID email of the developer account |
+| `APPLE_TEAM_ID` | Team ID (e.g. `W2Z92AW32J`) |
+| `APPLE_APP_PASSWORD` | An app-specific password from account.apple.com |
+
 The Windows build needs the WebView2 runtime, which is preinstalled on Windows 10/11.
 
 ## Appearance
