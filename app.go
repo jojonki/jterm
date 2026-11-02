@@ -93,6 +93,7 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.store = st
 	cleanupOldUpdate()
+	applyWindowIcon()
 }
 
 func (a *App) shutdown(context.Context) {
