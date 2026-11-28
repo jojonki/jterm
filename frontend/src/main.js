@@ -101,7 +101,15 @@ class SessionList {
   constructor(input, listEl, { onOpen, singleClick = false }) {
     this.input = input;
     this.listEl = listEl;
-    this.onOpen = onOpen;
+    // 決定したら検索語をクリアして、次の検索で前のキーが残らないようにする
+    this.onOpen = (s, where) => {
+      if (this.input.value) {
+        this.input.value = '';
+        this.sel = 0;
+        this.render();
+      }
+      onOpen(s, where);
+    };
     this.singleClick = singleClick;
     this.sel = 0;
     this.items = [];
