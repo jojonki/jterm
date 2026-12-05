@@ -8,6 +8,10 @@ import {
   applyAppearance, applyLook, xtermTheme, onAppearanceChange,
 } from './appearance.js';
 import { initSettings } from './settings-ui.js';
+import {
+  reconnectSetting, newReconnectState, noteStarted, noteClosed, ineligibility, tryConsume,
+  closedMessage, createPendingSelection, isPlainClick, exceededSlop,
+} from './reconnect.js';
 import * as Backend from '../wailsjs/go/main/App';
 import {
   EventsOn, ClipboardGetText, ClipboardSetText, BrowserOpenURL,
@@ -171,6 +175,7 @@ class SessionList {
         break;
       }
       case 'Escape':
+        pendingSelect.cancel();
         if (this.input.value) {
           this.input.value = '';
           this.sel = 0;
@@ -223,6 +228,10 @@ class Pane {
     this.term = null;
     this.picker = null;
     this.unsubData = null;
+    this.destroyed = false;
+    this.onDemand = false; // 現在の接続が選択時の自動再接続によるものか
+    this.rc = newReconnectState();
+    this.clickDown = null; // 端末本文の単クリック判定用
 
     this.titleEl = h('span', { class: 'title' });
     this.dotEl = h('span', { class: 'dot empty' });
@@ -235,6 +244,15 @@ class Pane {
     this.el = h('div', { class: 'pane' }, this.bgEl, this.header, this.body);
     this.el.addEventListener('mousedown', () => setActivePane(this, false));
     this.el.addEventListener('focusin', () => setActivePane(this, false));
+    // ペイン見出し(× を除く)の左クリックは明示的な選択
+    this.header.addEventListener('click', (e) => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      if (suppressClickReconnect) {
+        suppressClickReconnect = false;
+        return;
+      }
+      selectNow(this);
+    });
   }
 
   get title() {
@@ -300,6 +318,11 @@ class Pane {
     term.onSelectionChange(() => {
       const text = term.getSelection();
       if (text) ClipboardSetText(text);
+      // 選択が起きたらクリックによる自動再接続はしない
+      if (term.hasSelection()) {
+        if (this.clickDown) this.clickDown.hadSelection = true;
+        pendingSelect.cancelIf((c) => c.paneId === this.id);
+      }
     });
 
     this.termEl = h('div', { style: 'height:100%' });
@@ -322,7 +345,58 @@ class Pane {
       termMenu(this, e.clientX, e.clientY);
     });
     this.term = term;
+    this.watchClicks();
     new ResizeObserver(() => this.refit()).observe(this.body);
+  }
+
+  // watchClicks は端末本文の左単クリックを、選択時の自動再接続のきっかけとして扱う。
+  // 選択・ドラッグ(往復を含む)・ダブルクリック・修飾キー・スクロールバー・メニューを閉じるクリックは除き、
+  // 確定は CLICK_DELAY 待ってから行う。
+  watchClicks() {
+    const ev = (e) => ({
+      x: e.clientX, y: e.clientY, button: e.button,
+      shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey,
+    });
+    const onScrollbar = (e) => !!e.target.closest?.('.scrollbar');
+    const cancel = () => {
+      this.clickDown = null;
+      pendingSelect.cancelIf((c) => c.paneId === this.id);
+    };
+    this.body.addEventListener('pointerdown', (e) => {
+      // 2回目の押下(ダブルクリックなど)が来たら、1回目の待ちをすぐ取り消す
+      pendingSelect.cancelIf((c) => c.paneId === this.id);
+      this.clickDown = null;
+      if (suppressClickReconnect || !$('#ctxmenu').hidden) return;
+      if (!this.term || this.picker || onScrollbar(e) || e.button !== 0) return;
+      this.clickDown = { ...ev(e), pointerId: e.pointerId, hadSelection: this.term.hasSelection(), moved: false };
+    }, true);
+    this.body.addEventListener('pointermove', (e) => {
+      if (!this.clickDown || e.pointerId !== this.clickDown.pointerId || this.clickDown.moved) return;
+      if (exceededSlop(this.clickDown, { x: e.clientX, y: e.clientY })) this.clickDown.moved = true;
+    }, true);
+    // Chromium では pointerup.detail が 0 になるため、クリック回数の判定には click.detail を使う
+    this.body.addEventListener('click', (e) => {
+      const down = this.clickDown;
+      this.clickDown = null;
+      if (suppressClickReconnect) {
+        suppressClickReconnect = false;
+        return;
+      }
+      if (e.detail > 1) {
+        pendingSelect.cancelIf((c) => c.paneId === this.id);
+        return;
+      }
+      if (!down || !this.term) return;
+      if (!isPlainClick(down, ev(e), {
+        hadSelection: down.hadSelection || this.term.hasSelection(),
+        moved: down.moved,
+        detail: e.detail,
+      })) return;
+      selectLater(this);
+    }, true);
+    this.body.addEventListener('dblclick', cancel, true);
+    this.body.addEventListener('pointercancel', cancel, true);
+    this.body.addEventListener('wheel', cancel, { capture: true, passive: true });
   }
 
   refit() {
@@ -359,19 +433,33 @@ class Pane {
     this.focus();
   }
 
-  start() {
+  // start は接続を始める。onDemand は選択時の自動再接続(問い合わせを出さない非対話の接続)。
+  start({ onDemand = false, expectedTarget = null } = {}) {
     this.disconnect();
     this.setBar(null);
-    this.connId = `${this.id}-${++this.attempt}-${crypto.randomUUID()}`;
-    connPanes.set(this.connId, this);
-    this.unsubData = EventsOn(`data:${this.connId}`, (b64) => this.term.write(b64ToBytes(b64)));
+    // 古い接続のイベントや失敗が、新しい接続の表示を壊さないよう connId で見分ける
+    const connId = `${this.id}-${++this.attempt}-${crypto.randomUUID()}`;
+    const live = () => this.connId === connId && !this.destroyed;
+    this.connId = connId;
+    this.onDemand = onDemand;
+    noteStarted(this.rc, this.session);
+    connPanes.set(connId, this);
+    this.unsubData = EventsOn(`data:${connId}`, (b64) => {
+      if (live()) this.term.write(b64ToBytes(b64));
+    });
     this.state = 'connecting';
     // 入力できる状態になるまでカーソルを隠す
     this.term.write('\x1b[?25l');
     this.update();
     try { this.fit.fit(); } catch { /* ignore */ }
-    Backend.Connect(this.connId, this.session.id, this.term.cols, this.term.rows).catch((err) => {
-      this.onStatus({ state: 'closed', message: String(err) });
+    const req = onDemand
+      ? Backend.ConnectOnDemand(
+        connId, this.session.id, this.term.cols, this.term.rows,
+        expectedTarget?.host ?? '', expectedTarget?.port ?? 0, expectedTarget?.user ?? '',
+      )
+      : Backend.Connect(connId, this.session.id, this.term.cols, this.term.rows);
+    req.catch((err) => {
+      if (live()) this.onStatus({ conn: connId, state: 'closed', reason: 'connect_failed', message: String(err) });
     });
   }
 
@@ -388,22 +476,33 @@ class Pane {
     this.start();
   }
 
-  onStatus({ state, message }) {
+  onStatus({ conn, state, message, reason }) {
+    if (conn !== this.connId || this.destroyed) return;
     if (state === 'connected') {
       this.state = 'connected';
       this.term.write('\x1b[?25h');
-      if (this === activePane() && !document.querySelector('dialog[open]')) this.focus();
+      // 自動再接続のときは、その間に検索欄などへ移ったフォーカスを奪わない
+      const auto = this.onDemand;
+      this.onDemand = false; // 繋がった後の切断は通常の切断として表示する
+      if (this === activePane() && !document.querySelector('dialog[open]') && (!auto || this.focusIsHere())) this.focus();
     } else if (state === 'closed') {
+      if (this.state === 'closed') return;
       this.state = 'closed';
+      noteClosed(this.rc, conn, reason);
       this.term.write('\x1b[?25l');
-      const msg = message ? `Disconnected: ${message}` : 'Disconnected';
-      this.term.write(`\r\n\x1b[33m${msg.replace(/\r?\n/g, '\r\n')}\x1b[0m\r\n`);
-      this.setBar(message ? `Disconnected: ${message.split(/\r?\n/)[0]}` : 'Disconnected');
-      connPanes.delete(this.connId);
+      const { term, bar } = closedMessage({ reason, message, onDemand: this.onDemand });
+      this.term.write(`\r\n\x1b[33m${term.replace(/\r?\n/g, '\r\n')}\x1b[0m\r\n`);
+      this.setBar(bar);
+      connPanes.delete(conn);
       this.unsubData?.();
       this.unsubData = null;
     }
     this.update();
+  }
+
+  focusIsHere() {
+    const a = document.activeElement;
+    return !a || a === document.body || this.el.contains(a);
   }
 
   setBar(msg) {
@@ -412,7 +511,7 @@ class Pane {
     if (msg == null) return;
     this.bar = h('div', { class: 'pane-bar' },
       h('span', { class: 'msg', text: msg, title: msg }),
-      h('button', { class: 'primary', text: `Reconnect (${MOD_LABEL}R)`, onclick: () => this.reconnect() }),
+      h('button', { class: 'primary', text: `Reconnect (${MOD_LABEL}R)`, onclick: () => { pendingSelect.cancel(); this.reconnect(); } }),
       h('button', { text: 'Close', onclick: () => closePane(this) }));
     this.el.append(this.bar);
   }
@@ -425,6 +524,8 @@ class Pane {
   }
 
   destroy() {
+    this.destroyed = true;
+    pendingSelect.cancelIf((c) => c.paneId === this.id);
     this.disconnect();
     this.term?.dispose();
     this.el.remove();
@@ -498,7 +599,15 @@ class Tab {
       onmousedown: (e) => {
         if (e.button === 1) { e.preventDefault(); closeTab(this); }
       },
-      onclick: () => activateTab(this),
+      onclick: (e) => {
+        if (e.button !== 0) return;
+        activateTab(this);
+        if (suppressClickReconnect) {
+          suppressClickReconnect = false;
+          return;
+        }
+        selectNow(this.active);
+      },
       ondragstart: (e) => {
         e.dataTransfer.setData('text/x-tab', String(this.id));
         e.dataTransfer.effectAllowed = 'move';
@@ -578,6 +687,7 @@ class Tab {
         document.body.classList.remove(`resizing-${node.dir}`);
         window.removeEventListener('mousemove', move);
         window.removeEventListener('mouseup', up);
+        pendingSelect.cancel();
         this.active?.focus();
       };
       window.addEventListener('mousemove', move);
@@ -635,6 +745,7 @@ function activateTab(tab) {
 }
 
 function closeTab(tab) {
+  pendingSelect.cancel();
   for (const p of tab.panes()) p.destroy();
   const i = tabs.indexOf(tab);
   tabs.splice(i, 1);
@@ -677,6 +788,7 @@ function splitPane(pane, dir, session) {
 }
 
 function closePane(pane) {
+  pendingSelect.cancel();
   const tab = pane.tab;
   const leaf = pane.node;
   if (!leaf.parent) {
@@ -728,8 +840,72 @@ function focusDirection(dx, dy) {
     const dist = along + across * 2;
     if (dist < bestDist) { bestDist = dist; best = p; }
   }
-  if (best) setActivePane(best);
+  if (best) {
+    setActivePane(best);
+    selectNow(best);
+  }
 }
+
+// ---------------------------------------------------------------------------
+// 選択した切断済みペインのオンデマンド再接続
+//
+// 通信断(transport_lost)で閉じた SSH ペインを、ユーザーが明示的に選んだときに1回だけ
+// 非対話で繋ぎ直す。タイマーや一括の再接続はしない。
+
+const pendingSelect = createPendingSelection();
+
+function findPane(id) {
+  for (const t of tabs) for (const p of t.panes()) if (p.id === id) return p;
+  return null;
+}
+
+function reconnectContext(pane) {
+  const latest = pane.session ? sessions.find((s) => s.id === pane.session.id) ?? null : null;
+  return { enabled: reconnectSetting().get(), state: pane.state, latest };
+}
+
+function reconnectEligible(pane) {
+  return !!pane && !pane.destroyed && !!pane.term && ineligibility(pane.rc, reconnectContext(pane)) === null;
+}
+
+// maybeAutoReconnect は適格なら、その切断について1回だけ自動で繋ぎ直す。
+function maybeAutoReconnect(pane) {
+  if (!pane || pane.destroyed || !pane.term || document.querySelector('dialog[open]')) return false;
+  const ctx = reconnectContext(pane);
+  if (!tryConsume(pane.rc, ctx)) return false;
+  const expectedTarget = pane.rc.target;
+  pane.session = ctx.latest;
+  pane.applyLook();
+  pane.term.write('\r\n\x1b[90mReconnecting…\x1b[0m\r\n');
+  pane.start({ onDemand: true, expectedTarget });
+  return true;
+}
+
+// selectNow はタブ見出し・ペイン見出しのクリックやショートカットで選んだペインをすぐ判定する。
+function selectNow(pane) {
+  pendingSelect.cancel();
+  maybeAutoReconnect(pane);
+}
+
+// selectLater は端末本文の単クリックを、ダブルクリックや選択でないと分かるまで保留する。
+function selectLater(pane) {
+  if (!reconnectEligible(pane)) return;
+  pendingSelect.set({ paneId: pane.id, disconnectedConnId: pane.rc.disconnectedConnId, kind: 'click' }, firePending);
+}
+
+function firePending({ paneId, disconnectedConnId }) {
+  const pane = findPane(paneId);
+  // 待っている間に別のペインへ移ったり、状態が変わったりしていたら何もしない
+  if (!pane || pane !== activePane() || pane.rc.disconnectedConnId !== disconnectedConnId) return;
+  maybeAutoReconnect(pane);
+}
+
+// 別の場所を押したら、保留中の単クリック・Ctrl+Tab は取り消す(本文の押下は後で記録し直す)
+window.addEventListener('pointerdown', () => pendingSelect.cancel(), true);
+window.addEventListener('keyup', (e) => {
+  if (e.key === 'Control' || e.code === 'ControlLeft' || e.code === 'ControlRight') pendingSelect.confirm('ctrl-tab');
+}, true);
+window.addEventListener('blur', () => pendingSelect.cancel());
 
 // ---------------------------------------------------------------------------
 // ダイアログ
@@ -753,6 +929,7 @@ function cancelAsk(id) {
 
 function showNextAsk() {
   if (asking || !askQueue.length) return;
+  pendingSelect.cancel();
   asking = askQueue.shift();
   const dlg = $('#prompt-dialog');
   const input = $('#pd-input');
@@ -770,6 +947,7 @@ function showNextAsk() {
 }
 
 function finishAsk(ok) {
+  pendingSelect.cancel();
   if (!asking) return;
   const cur = asking;
   asking = null;
@@ -811,6 +989,7 @@ function editSession(session) {
   $('#sd-clearpw-row').hidden = !session?.hasPassword;
   fillKeySelect(session?.keyFile ?? '');
   err.textContent = '';
+  pendingSelect.cancel();
   dlg.showModal();
   focusSoon(isNew && !session?.host && !session?.local ? form.host : form.name);
 
@@ -847,8 +1026,8 @@ function editSession(session) {
         });
         cleanup();
         form.password.value = '';
-        dlg.close();
         await reloadSessions();
+        dlg.close();
         resolve({ session: saved, connect: e.submitter?.value === 'connect' });
       } catch (ex) {
         err.textContent = String(ex);
@@ -887,12 +1066,14 @@ function focusSoon(el) {
 }
 
 async function editAndMaybeConnect(session) {
+  pendingSelect.cancel();
   const r = await editSession(session);
   if (r?.connect) openSession(r.session, 'tab');
   else activePane()?.focus();
 }
 
 async function newSessionInto(pane) {
+  pendingSelect.cancel();
   const r = await editSession(null);
   if (!r) return pane?.focus();
   if (pane && pane.state === 'empty') {
@@ -907,6 +1088,7 @@ async function newSessionInto(pane) {
 // コンテキストメニュー
 
 function showMenu(items, x, y) {
+  pendingSelect.cancel();
   const menu = $('#ctxmenu');
   menu.replaceChildren(...items.map((it) => (it === '-'
     ? h('hr')
@@ -925,10 +1107,33 @@ function hideMenu() {
   $('#ctxmenu').hidden = true;
 }
 
+// コンテキストメニューを閉じるためのクリックでは、その下のペインやタブの再接続を起こさない。
+let suppressClickReconnect = false;
+
+function dismissMenuOnOutsidePress(e) {
+  const menu = $('#ctxmenu');
+  if (!menu.hidden && !menu.contains(e.target)) {
+    suppressClickReconnect = true;
+    pendingSelect.cancel();
+    hideMenu();
+  } else if (menu.hidden) {
+    suppressClickReconnect = false;
+  }
+}
+
+window.addEventListener('pointerdown', dismissMenuOnOutsidePress, true);
 window.addEventListener('mousedown', (e) => {
-  if (!$('#ctxmenu').contains(e.target)) hideMenu();
+  const menu = $('#ctxmenu');
+  if (!menu.hidden && !menu.contains(e.target)) {
+    suppressClickReconnect = true;
+    pendingSelect.cancel();
+    hideMenu();
+  }
 }, true);
-window.addEventListener('blur', hideMenu);
+window.addEventListener('blur', () => {
+  suppressClickReconnect = false;
+  hideMenu();
+});
 // メニューを押しても端末からフォーカスを奪わない
 $('#ctxmenu').addEventListener('mousedown', (e) => e.preventDefault());
 
@@ -1045,6 +1250,11 @@ onAppearanceChange(() => {
 
 // キャプチャ段階で処理して、xterm にキーが渡らないようにする
 document.addEventListener('keydown', (e) => {
+  // 保留中の選択は、Ctrl+Tab の続き以外のキー操作で取り消す
+  const pend = pendingSelect.current;
+  if (pend && !(pend.kind === 'ctrl-tab' && (e.key === 'Control' || e.key === 'Shift' || (e.ctrlKey && e.code === 'Tab')))) {
+    pendingSelect.cancel();
+  }
   if (document.querySelector('dialog[open]')) return;
   // 検索欄などの通常の入力欄では、コピー・貼り付け等は標準の動作に任せる
   const inField = e.target.matches?.('input, textarea:not(.xterm-helper-textarea)');
@@ -1055,12 +1265,29 @@ document.addEventListener('keydown', (e) => {
     // 一般的な端末と同じく Shift+Insert で貼り付け、Ctrl+Insert でコピー
     action = e.shiftKey ? () => activePane()?.paste() : () => activePane()?.copy();
   } else if (e.ctrlKey && e.code === 'Tab') {
-    action = () => cycleTab(e.shiftKey ? -1 : 1);
+    action = () => {
+      const before = currentTab;
+      cycleTab(e.shiftKey ? -1 : 1);
+      // Ctrl を離したときに、そのとき選ばれているタブだけを対象にする
+      const p = currentTab?.active;
+      if (currentTab !== before && p && reconnectEligible(p)) {
+        pendingSelect.set({ paneId: p.id, disconnectedConnId: p.rc.disconnectedConnId, kind: 'ctrl-tab' }, firePending);
+      } else {
+        pendingSelect.cancel();
+      }
+    };
   } else if (isMod(e) || isMacOptionAlias(e)) {
     const sc = shortcuts.find(([code]) => code === e.code);
     if (sc) action = sc[2];
     const m = /^Digit([1-9])$/.exec(e.code);
-    if (m) action = () => { const t = tabs[Number(m[1]) - 1]; if (t) activateTab(t); };
+    if (m) {
+      action = () => {
+        const t = tabs[Number(m[1]) - 1];
+        if (!t) return;
+        activateTab(t);
+        selectNow(t.active);
+      };
+    }
   }
   if (!action) return;
   e.preventDefault();
@@ -1107,6 +1334,7 @@ function renderShortcutHelp() {
 EventsOn('ssh:status', (ev) => connPanes.get(ev.conn)?.onStatus(ev));
 
 EventsOn('ssh:prompt', async (ev) => {
+  pendingSelect.cancel();
   const pane = connPanes.get(ev.conn);
   if (pane && pane.tab !== currentTab) activateTab(pane.tab);
   if (pane) setActivePane(pane, false);

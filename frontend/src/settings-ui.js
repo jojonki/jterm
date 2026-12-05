@@ -7,6 +7,7 @@ import {
   THEMES, ACCENT_PRESETS, OPACITY_RANGE, LINKS, PRESET_IMAGES, DEFAULT_IMAGE_OPACITY,
   getSettings, getTheme, update, reset, currentColors, onAppearanceChange,
 } from './appearance.js';
+import { reconnectSetting } from './reconnect.js';
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -55,6 +56,7 @@ export function initSettings({ shortcutRows, activeSession, saveLook }) {
   const tabsNav = $('#ad-tabs');
   const TABS = [
     ['appearance', 'Appearance'],
+    ['connection', 'Connection'],
     ['sshconfig', 'SSH Config'],
     ['shortcuts', 'Shortcuts'],
     ['about', 'About'],
@@ -199,6 +201,24 @@ export function initSettings({ shortcutRows, activeSession, saveLook }) {
     rangeRow.append(range, out);
     body.append(field('Background opacity (all sessions)', rangeRow));
     body.append(el('div', 'hint', 'Opacity needs a compositor that supports window transparency (macOS, Windows 11). Background images are set per session: switch to the Session tab.'));
+  }
+
+  function renderConnection() {
+    body.replaceChildren();
+    const setting = reconnectSetting();
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = setting.get();
+    box.addEventListener('change', () => setting.set(box.checked));
+    const row = el('label', 'check');
+    row.append(box, document.createTextNode('Reconnect dropped SSH sessions on selection'));
+    body.append(
+      field(null, row),
+      el('div', 'hint', 'When an SSH connection drops because the network was lost, selecting that pane or tab '
+        + 'reconnects it once, automatically. If a password, passphrase, two-factor code or host key confirmation '
+        + 'is needed, use Reconnect instead. Sessions that ended normally (for example with exit) and local shells '
+        + 'are not reconnected.'),
+    );
   }
 
   function renderSSHConfig() {
@@ -372,7 +392,7 @@ export function initSettings({ shortcutRows, activeSession, saveLook }) {
       b.addEventListener('click', () => show(id));
       return b;
     }));
-    ({ appearance: renderSettings, sshconfig: renderSSHConfig, shortcuts: renderShortcuts, about: renderAbout })[current]();
+    ({ appearance: renderSettings, connection: renderConnection, sshconfig: renderSSHConfig, shortcuts: renderShortcuts, about: renderAbout })[current]();
     const resetBtn = $('#ad-reset');
     resetBtn.hidden = current !== 'appearance';
     resetBtn.textContent = scope === 'session' && activeSession() ? 'Reset this session' : 'Reset Global appearance';

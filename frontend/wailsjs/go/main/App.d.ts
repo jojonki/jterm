@@ -10,6 +10,8 @@ export function CheckForUpdate():Promise<main.UpdateInfo>;
 
 export function Connect(arg1:string,arg2:string,arg3:number,arg4:number):Promise<void>;
 
+export function ConnectOnDemand(arg1:string,arg2:string,arg3:number,arg4:number,arg5:string,arg6:number,arg7:string):Promise<void>;
+
 export function DeleteSession(arg1:string):Promise<void>;
 
 export function Disconnect(arg1:string):Promise<void>;

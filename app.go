@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -55,6 +56,9 @@ type App struct {
 	store   *Store
 	conns   map[string]*conn
 	prompts map[string]chan promptReply
+
+	// emit はフロントエンドへのイベント送信。nil なら Wails のランタイムを使う(テストで差し替える)
+	emit func(name string, data ...any)
 }
 
 // conn は1つのペインに対応する SSH 接続。
@@ -299,25 +303,66 @@ func (a *App) LoadImage(path string) (string, error) {
 
 // notifySessions は a.mu を保持した状態で呼ぶ。
 func (a *App) notifySessions() {
-	runtime.EventsEmit(a.ctx, "sessions:changed")
+	a.emitEvent("sessions:changed")
 }
 
 // ---- 接続 ----
+
+// closed イベントの reason。フロントエンドは transport_lost のときだけ、選択時の自動再接続の対象にする。
+const (
+	// シェルの起動後、正常終了の通知がないまま SSH の接続自体が切れた(EOF・切断・キープアライブ無応答)
+	reasonTransportLost = "transport_lost"
+	// リモートのシェルが終了した(exit 0 / exit 1 / シグナルなど)
+	reasonRemoteExit = "remote_exit"
+	// Disconnect / DisconnectAll / アプリ終了などで閉じた。通信エラーと重なってもこれを優先する
+	reasonUserClosed = "user_closed"
+	// ローカルシェルの終了・起動失敗
+	reasonLocal = "local"
+	// 非対話の接続で、ユーザーの入力や承認が必要なため中断した
+	reasonInteractionRequired = "interaction_required"
+	// シェルの起動前に失敗した(TCP・認証・ホスト鍵の変更・セッション/PTY/シェルの要求など)
+	reasonConnectFailed = "connect_failed"
+	// 接続は生きているのにチャネルだけ閉じたなど、通信断の根拠がない
+	reasonUnknown = "unknown"
+)
+
+// テストで短くできるよう変数にしている。
+var (
+	keepaliveInterval          = 30 * time.Second       // キープアライブを送る間隔
+	keepaliveTimeout           = 15 * time.Second       // キープアライブの応答期限
+	transportWaitGrace         = 250 * time.Millisecond // チャネルが閉じてから接続の終了を待つ時間
+	nonInteractiveSetupTimeout = 15 * time.Second       // 非対話の接続でシェル起動までに許す時間
+)
 
 type statusEvent struct {
 	Conn    string `json:"conn"`
 	State   string `json:"state"` // connecting / connected / closed
 	Message string `json:"message"`
+	Reason  string `json:"reason,omitempty"` // closed のときだけ設定する
+}
+
+// emitEvent はフロントエンドへイベントを送る。
+func (a *App) emitEvent(name string, data ...any) {
+	if a.emit != nil {
+		a.emit(name, data...)
+		return
+	}
+	runtime.EventsEmit(a.ctx, name, data...)
 }
 
 func (a *App) emitStatus(id, state, msg string) {
-	runtime.EventsEmit(a.ctx, "ssh:status", statusEvent{Conn: id, State: state, Message: msg})
+	a.emitEvent("ssh:status", statusEvent{Conn: id, State: state, Message: msg})
+}
+
+// emitClosed は接続ごとに1回だけ、run の最後で呼ぶ。
+func (a *App) emitClosed(id, reason, msg string) {
+	a.emitEvent("ssh:status", statusEvent{Conn: id, State: "closed", Message: msg, Reason: reason})
 }
 
 func (a *App) emitText(id, text string) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\n", "\r\n")
-	runtime.EventsEmit(a.ctx, "data:"+id, base64.StdEncoding.EncodeToString([]byte(text)))
+	a.emitEvent("data:"+id, base64.StdEncoding.EncodeToString([]byte(text)))
 }
 
 // Connect は connID で識別される接続を開始する。結果はイベントで通知する。
@@ -325,11 +370,38 @@ func (a *App) emitText(id, text string) {
 //   - ssh:status     状態の変化
 //   - ssh:prompt     パスワードなどの問い合わせ
 func (a *App) Connect(connID, sessionID string, cols, rows int) error {
+	return a.connect(connID, sessionID, cols, rows, true, "", 0, "")
+}
+
+// ConnectOnDemand は、選択された切断済みペインを自動で繋ぎ直すための非対話の接続を開始する。
+// 問い合わせ(ssh:prompt)を一切出さず、保存済みの資格情報や known_hosts も変更しない。
+// 切断元と接続先(expectedHost / expectedPort / expectedUser)が食い違っていれば拒否する。
+// 入力や承認が必要なら reason "interaction_required" で閉じる。ローカルシェルには使えない。
+func (a *App) ConnectOnDemand(connID, sessionID string, cols, rows int, expectedHost string, expectedPort int, expectedUser string) error {
+	return a.connect(connID, sessionID, cols, rows, false, expectedHost, expectedPort, expectedUser)
+}
+
+func normalizePort(port int) int {
+	if port == 0 {
+		return 22
+	}
+	return port
+}
+
+func (a *App) connect(connID, sessionID string, cols, rows int, interactive bool, expectedHost string, expectedPort int, expectedUser string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.store.get(sessionID)
 	if s == nil {
 		return errors.New("session not found")
+	}
+	if !interactive {
+		if s.Local {
+			return errors.New("auto-reconnect is not available for local sessions")
+		}
+		if s.Host != expectedHost || normalizePort(s.Port) != normalizePort(expectedPort) || s.User != expectedUser {
+			return errors.New("session target changed")
+		}
 	}
 	if _, dup := a.conns[connID]; dup {
 		return errors.New("duplicate connection ID")
@@ -337,39 +409,49 @@ func (a *App) Connect(connID, sessionID string, cols, rows int) error {
 	ctx, cancel := context.WithCancel(a.ctx)
 	c := &conn{id: connID, ctx: ctx, cancel: cancel, cols: cols, rows: rows}
 	a.conns[connID] = c
-	go a.run(c, *s)
+	go a.run(c, *s, interactive)
 	return nil
 }
 
-func (a *App) run(c *conn, s Session) {
-	defer func() {
-		a.mu.Lock()
-		delete(a.conns, c.id)
-		a.mu.Unlock()
-		c.close()
-	}()
+// run は接続を最後まで面倒を見て、closed イベントをちょうど1回送る。
+func (a *App) run(c *conn, s Session, interactive bool) {
+	reason, msg := a.runConn(c, s, interactive)
+	// Disconnect / DisconnectAll と同じ a.mu の中で登録解除とキャンセル確認を行う。
+	// shell() が終了理由を確定した直後に手動切断された場合でも user_closed を優先する。
+	a.mu.Lock()
+	delete(a.conns, c.id)
+	canceled := c.ctx.Err() != nil
+	a.mu.Unlock()
+	if canceled && reason != reasonUserClosed {
+		reason, msg = reasonUserClosed, ""
+	}
+	c.close()
+	a.emitClosed(c.id, reason, msg)
+}
 
+func (a *App) runConn(c *conn, s Session, interactive bool) (reason, msg string) {
 	a.emitStatus(c.id, "connecting", "")
-	var (
-		client   *ssh.Client
-		remember string
-	)
+	var res dialResult
 	if !s.Local {
-		res, err := dialSession(c.ctx, s, &connPrompter{a: a, c: c, title: s.Name})
+		var err error
+		res, err = dialSession(c.ctx, s, &connPrompter{a: a, c: c, title: s.Name}, interactive)
 		if err != nil {
-			if c.ctx.Err() != nil {
-				err = errCanceled
+			switch {
+			case c.ctx.Err() != nil:
+				return reasonUserClosed, errCanceled.Error()
+			case errors.Is(err, errInteractionRequired):
+				return reasonInteractionRequired, interactionMessage(err)
+			default:
+				return reasonConnectFailed, err.Error()
 			}
-			a.emitStatus(c.id, "closed", err.Error())
-			return
 		}
-		client, remember = res.client, res.passwordToRemember
+		defer res.release()
 	}
 
 	a.mu.Lock()
 	if st := a.store.get(s.ID); st != nil {
 		st.LastUsed = time.Now()
-		if remember != "" {
+		if remember := res.passwordToRemember; remember != "" && interactive {
 			if err := setSecret(st.ID, remember); err == nil {
 				st.HasPassword = true
 			} else {
@@ -381,32 +463,44 @@ func (a *App) run(c *conn, s Session) {
 	}
 	a.mu.Unlock()
 
-	var err error
 	if s.Local {
-		err = a.localShell(c, s.Shell)
-	} else {
-		err = a.shell(c, client)
+		err := a.localShell(c, s.Shell)
+		if c.ctx.Err() != nil {
+			return reasonUserClosed, ""
+		}
+		if err != nil {
+			return reasonLocal, err.Error()
+		}
+		return reasonLocal, ""
 	}
-	msg := ""
-	if err != nil {
-		msg = err.Error()
-	}
-	a.emitStatus(c.id, "closed", msg)
+	return a.shell(c, res)
 }
 
-func (a *App) shell(c *conn, client *ssh.Client) error {
+// shell はリモートのシェルを起動し、終了するまで待って終了理由を返す。
+func (a *App) shell(c *conn, res dialResult) (reason, msg string) {
+	client := res.client
+	// シェルの起動前の失敗
+	fail := func(err error) (string, string) {
+		client.Close()
+		if c.ctx.Err() != nil {
+			return reasonUserClosed, ""
+		}
+		if !res.setupDeadline.IsZero() && (isTimeout(err) || !time.Now().Before(res.setupDeadline)) {
+			err = errSetupTimeout
+		}
+		return reasonConnectFailed, err.Error()
+	}
+
 	sess, err := client.NewSession()
 	if err != nil {
-		client.Close()
-		return err
+		return fail(err)
 	}
 	out := &eventWriter{a: a, id: c.id}
 	sess.Stdout = out
 	sess.Stderr = out
 	stdin, err := sess.StdinPipe()
 	if err != nil {
-		client.Close()
-		return err
+		return fail(err)
 	}
 
 	c.mu.Lock()
@@ -415,7 +509,8 @@ func (a *App) shell(c *conn, client *ssh.Client) error {
 	cols, rows := c.cols, c.rows
 	c.mu.Unlock()
 	if c.ctx.Err() != nil {
-		return errCanceled
+		client.Close()
+		return reasonUserClosed, ""
 	}
 	if cols <= 0 || rows <= 0 {
 		cols, rows = 80, 24
@@ -427,43 +522,112 @@ func (a *App) shell(c *conn, client *ssh.Client) error {
 		ssh.TTY_OP_OSPEED: 14400,
 	}
 	if err := sess.RequestPty("xterm-256color", rows, cols, modes); err != nil {
-		return err
+		return fail(err)
 	}
 	if err := sess.Shell(); err != nil {
-		return err
+		return fail(err)
 	}
+	// 非対話の接続の期限を外してから接続済みを知らせる
+	res.release()
 	a.emitStatus(c.id, "connected", "")
 
-	// キープアライブ。応答がなければ切断する。
+	// 接続自体の終了を見張る。チャネルの終了より少し遅れて届くことがある
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- client.Wait() }()
+
+	done := make(chan struct{})
+	kaExited := make(chan struct{})
+	var kaTimedOut atomic.Bool
 	go func() {
-		t := time.NewTicker(30 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-c.ctx.Done():
-				return
-			case <-t.C:
-				if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
-					client.Close()
-					return
-				}
-			}
-		}
+		defer close(kaExited)
+		keepalive(client, done, keepaliveInterval, keepaliveTimeout, &kaTimedOut)
 	}()
 
 	err = sess.Wait()
+	reason, msg = classifyShellExit(c.ctx, err, &kaTimedOut, waitCh)
+
+	close(done)
+	client.Close()
+	<-kaExited
+	return reason, msg
+}
+
+// classifyShellExit は起動済みのシェルが終わった理由を判定する。client.Close() より前に呼ぶこと。
+func classifyShellExit(ctx context.Context, err error, kaTimedOut *atomic.Bool, waitCh <-chan error) (string, string) {
 	var exitErr *ssh.ExitError
 	switch {
-	case c.ctx.Err() != nil:
-		return nil // ユーザーが閉じた
+	case ctx.Err() != nil:
+		return reasonUserClosed, ""
 	case err == nil, errors.As(err, &exitErr):
-		return nil // リモートシェルの終了
+		return reasonRemoteExit, "" // リモートシェルの終了
+	case kaTimedOut.Load():
+		return reasonTransportLost, "connection lost (no response to keepalive)"
+	}
+
+	t := time.NewTimer(transportWaitGrace)
+	defer t.Stop()
+	select {
+	case <-waitCh:
+		switch {
+		case ctx.Err() != nil:
+			return reasonUserClosed, ""
+		case kaTimedOut.Load():
+			return reasonTransportLost, "connection lost (no response to keepalive)"
+		}
+		return reasonTransportLost, "connection lost"
+	case <-t.C:
+	}
+	switch {
+	case ctx.Err() != nil:
+		return reasonUserClosed, ""
+	case kaTimedOut.Load():
+		return reasonTransportLost, "connection lost (no response to keepalive)"
 	}
 	var missing *ssh.ExitMissingError
 	if errors.As(err, &missing) {
-		return errors.New("connection lost")
+		return reasonUnknown, "session closed without an exit status"
 	}
-	return err
+	return reasonUnknown, err.Error()
+}
+
+// keepalive は interval ごとにキープアライブを送り、timeout 以内に応答がなければ
+// timedOut を立てて接続を閉じる(ブロック中の SendRequest と sess.Wait を解除する)。
+// 送るのは常に1本だけ。done が閉じたら、送信中の要求の終了を待ってから戻る
+// (呼び出し側は done を閉じた後に client.Close() すること)。
+func keepalive(client *ssh.Client, done <-chan struct{}, interval, timeout time.Duration, timedOut *atomic.Bool) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+		}
+		reply := make(chan error, 1)
+		go func() {
+			// ok == false (err == nil) でもサーバーが応答したので生きているとみなす
+			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			reply <- err
+		}()
+		timer := time.NewTimer(timeout)
+		select {
+		case err := <-reply:
+			timer.Stop()
+			if err != nil {
+				client.Close()
+				return
+			}
+		case <-timer.C:
+			timedOut.Store(true)
+			client.Close()
+			<-reply
+			return
+		case <-done:
+			timer.Stop()
+			<-reply
+			return
+		}
+	}
 }
 
 func (c *conn) close() {
@@ -510,7 +674,14 @@ func (a *App) Resize(connID string, cols, rows int) {
 }
 
 func (a *App) Disconnect(connID string) {
-	if c := a.conn(connID); c != nil {
+	a.mu.Lock()
+	c := a.conns[connID]
+	if c != nil {
+		// run() の登録解除と同じロック内でキャンセルを確定させる
+		c.cancel()
+	}
+	a.mu.Unlock()
+	if c != nil {
 		c.close()
 	}
 }
@@ -532,7 +703,7 @@ type eventWriter struct {
 }
 
 func (w *eventWriter) Write(p []byte) (int, error) {
-	runtime.EventsEmit(w.a.ctx, "data:"+w.id, base64.StdEncoding.EncodeToString(p))
+	w.a.emitEvent("data:"+w.id, base64.StdEncoding.EncodeToString(p))
 	return len(p), nil
 }
 
@@ -557,7 +728,7 @@ func (p *connPrompter) prompt(req promptRequest) (promptReply, error) {
 	p.a.prompts[id] = ch
 	p.a.mu.Unlock()
 
-	runtime.EventsEmit(p.a.ctx, "ssh:prompt", promptEvent{
+	p.a.emitEvent("ssh:prompt", promptEvent{
 		ID: id, Conn: p.c.id, Kind: string(req.Kind),
 		Title: fmt.Sprintf("%s - %s", p.title, req.Title), Message: req.Message,
 	})
@@ -571,7 +742,7 @@ func (p *connPrompter) prompt(req promptRequest) (promptReply, error) {
 		p.a.mu.Lock()
 		delete(p.a.prompts, id)
 		p.a.mu.Unlock()
-		runtime.EventsEmit(p.a.ctx, "ssh:prompt-cancel", id)
+		p.a.emitEvent("ssh:prompt-cancel", id)
 		return promptReply{}, errCanceled
 	}
 }
